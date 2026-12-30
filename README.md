@@ -1,57 +1,79 @@
 # Rootline
 
-**Fast. Local. No AI required.**
+Rootline is a command-line tool for inspecting unfamiliar repositories. Run it in a project directory to see what's there, which build systems it uses and which tools you might be missing.
 
-Rootline is an early Rust-based repository inspection tool. Its goal is to make project structure, dependencies, environment issues, and change impact visible without cloud services or executing project code.
+It's written in Rust and runs locally. Once installed, it needs no internet connection, API key or AI service. It does not build the project or run its scripts.
 
 ## Install
 
+With Node.js 18 or later:
+
 ```sh
 npm install -g @star1xr/rootline
-rootline doctor
-# Or run without a global installation:
+```
+
+If you don't want a global installation:
+
+```sh
 npx @star1xr/rootline doctor
 ```
 
-## Development build
+The npm package includes native binaries for Linux, Windows and macOS (x64 and ARM64), plus Android ARM64 for Termux. No Rust compiler is needed to use the package. Update an existing global installation with `npm update -g @star1xr/rootline`.
+
+## Usage
+
+Open a terminal in the repository you want to inspect.
 
 ```sh
+rootline
+rootline scan --json
+rootline doctor
+```
+
+`rootline` and `rootline info` print file counts, repository size, detected languages and build manifests. `scan` currently returns the same information. `doctor` checks the build tools associated with the discovered manifests and reports problems it can detect without running the build.
+
+For instance, in an Android project, Doctor can tell you whether the SDK was found and whether a Makefile's declared Android cross-compiler is available. It checks for a working Gradle wrapper layout before warning about a missing global Gradle installation.
+
+## How it works
+
+```mermaid
+flowchart LR
+    Repo["Project directory"] --> Walk["Parallel directory scan"]
+    Walk --> Filter["Ignore rules and file metadata"]
+    Filter --> Report["Repository report"]
+    Filter --> Markers["Recognized manifests"]
+    Markers --> Doctor["Doctor checks"]
+    Report --> Output["Text or JSON"]
+    Doctor --> Output
+    classDef node fill:#263931,stroke:#708f79,color:#ecefed
+    classDef result fill:#3d3737,stroke:#a86b65,color:#f0eeee
+    class Repo,Walk,Filter,Markers,Doctor,Report node
+    class Output result
+```
+
+The scanner reads directory entries and a limited amount of manifest content. Worker threads feed a bounded queue, and the reports are assembled and sorted before printing. Doctor uses the detected manifests to choose which tools to look for.
+
+## Build from source
+
+You'll need Rust 1.85 or later and Cargo.
+
+```sh
+git clone https://github.com/Star1xr/rootline.git
+cd rootline
 cargo build --release --locked
-cargo run -p rootline -- info --path .
-cargo run -p rootline -- scan --json --path .
-cargo run -p rootline -- doctor --path .
+cargo test --workspace --locked
 ```
 
-Current foundation: bounded parallel repository scanning, manifest discovery, Cargo package/dependency summaries, language file counts, project-specific tooling checks for all 50 recognized project types, Cargo TOML validation and versioned JSON output. Ignores common generated directories, respects ignore rules, and does not follow symlinks or execute project scripts.
+Run `target/release/rootline` (or `target/release/rootline.exe` on Windows). You can also run `cargo run -p rootline -- doctor --path .` while developing.
 
-### Supported project markers
+## Documentation
 
-Rootline detects build and project manifests by filename or well-known extension. Cargo metadata is parsed; ambiguous qmake, Ant build.xml, Julia Project.toml and bare Bazel markers require recognizable project evidence. Xcode markers must be inside an .xcodeproj directory. Other formats are detected, not executed or fully parsed. Generated Godot, Gradle, Dart and Python cache folders are skipped.
+- [Commands, output and exit codes](docs/usage.md)
+- [Project detection and Doctor checks](docs/project-types.md)
+- [Builds and benchmarks](docs/development.md)
 
-| Ecosystem | Recognized markers |
-| --- | --- |
-| Rust, C/C++ | Cargo, CMake, Make, Meson, Autotools, Bazel, SCons, Xmake, Ninja, qmake, Waf, Premake, PlatformIO, west, Fortran fpm |
-| JVM / Android | Gradle (Groovy/Kotlin DSL), Maven, Ant, Android manifests and native build files, sbt |
-| Web / scripting | npm, Deno, Python, Ruby, Composer, Dart/Flutter (pubspec.yaml), LuaRocks, Elm, Gleam, ReScript, Haxe |
-| Other languages | Go, .NET, Swift, CocoaPods, Xcode, Elixir, Erlang, Clojure, Haskell, OCaml, Zig, D, Julia, Nim, Crystal, V |
-| Game projects | Godot, Unity, Unreal |
+## Status
 
-Doctor checks PATH, recognized repository-local wrappers (such as Gradle and Maven), and selected standard toolchain locations. Gradle wrappers need a launcher, wrapper JAR and properties. Android checks distinguish an installed SDK/NDK from standalone tools and recognize literal Android cross-compiler assignments in Makefiles and externalNativeBuild in Gradle. Missing tools are warnings, not proof of a broken project; custom installations, SDKs and game editors may not be detected. It never runs project scripts, builds, installs packages, or accesses the network.
+Rootline is at version 0.2.1. The scanner and Doctor are available today. Incremental indexing, dependency graphs, symbol search, change-impact analysis and optional MCP support are planned; they are not part of this release. Cargo registry distribution is also planned.
 
-Use `--threads 1` for a sequential scan, or `--threads 4` to select a worker count. The default is detected CPUs, capped at eight.
-
-## Platform targets
-
-Linux and Windows (x86-64 and ARM64), macOS (Intel and Apple Silicon), and native Android/Termux ARM64 are build targets. Cross-platform tests run in the private CI workspace. Android builds use the NDK and the `aarch64-linux-android` Rust target (Android API 24+); actual device compatibility still requires testing.
-
-For a Termux test binary, extract the Android tar archive in Termux’s home directory and install the executable:
-
-```sh
-tar -xzf rootline-Android-ARM64.tar.gz
-install -m 755 rootline "$PREFIX/bin/rootline"
-rootline --help
-```
-
-Planned: incremental indexing and benchmarks, dependency graph, symbol search, change-impact analysis, CI checks, optional local MCP, and Cargo distribution.
-
-Version **0.2.1** is an early development snapshot, not a stable release.
+If a project is misidentified or Doctor misses a tool, please include the Rootline version, operating system and a small example of the relevant project files in a [GitHub issue](https://github.com/Star1xr/rootline/issues).
