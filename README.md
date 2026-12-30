@@ -36,7 +36,7 @@ Rootline detects build and project manifests by filename or well-known extension
 | Other languages | Go, .NET, Swift, CocoaPods, Xcode, Elixir, Erlang, Clojure, Haskell, OCaml, Zig, D, Julia, Nim, Crystal, V |
 | Game projects | Godot, Unity, Unreal |
 
-Doctor checks PATH, recognized repository-local wrappers (such as Gradle and Maven), and selected standard toolchain locations. Missing tools are warnings, not proof of a broken project; custom installations, SDKs and game editors may not be detected. It never runs project scripts, builds, installs packages, or accesses the network.
+Doctor checks PATH, recognized repository-local wrappers (such as Gradle and Maven), and selected standard toolchain locations. Gradle wrappers need a launcher, wrapper JAR and properties. Android checks distinguish an installed SDK/NDK from standalone tools and recognize literal Android cross-compiler assignments in Makefiles and externalNativeBuild in Gradle. Missing tools are warnings, not proof of a broken project; custom installations, SDKs and game editors may not be detected. It never runs project scripts, builds, installs packages, or accesses the network.
 
 Use `--threads 1` for a sequential scan, or `--threads 4` to select a worker count. The default is detected CPUs, capped at eight.
 
@@ -54,4 +54,4 @@ rootline --help
 
 Planned: incremental indexing and benchmarks, dependency graph, symbol search, change-impact analysis, CI checks, optional local MCP, and Cargo distribution.
 
-Version **0.2.0** is an early development snapshot, not a stable release.
+Version **0.2.1** is an early development snapshot, not a stable release.

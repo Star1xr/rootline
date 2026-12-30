@@ -1,5 +1,5 @@
 //! Probe tool availability without invoking executables or reading user credentials.
-use super::{executable_on_path, Finding, Manifest, Report};
+use super::{android_doctor, executable_on_path, Finding, Manifest, Report};
 use std::{
     collections::{BTreeMap, BTreeSet},
     env, fs,
@@ -63,7 +63,7 @@ fn rules(manifest: &Manifest) -> Vec<Rule> {
                 &[],
                 "ndk",
             )],
-            _ => vec![special("Android SDK", &["sdkmanager", "aapt2"], &[], "sdk")],
+            _ => vec![special("Android SDK", &[], &[], "sdk")],
         },
         "ant" => vec![rule("Ant", &["ant"]), rule("Java", &["java"])],
         "autotools" => vec![
@@ -226,20 +226,32 @@ fn installed_in_env(var: &str, candidates: &[&str]) -> bool {
     })
 }
 
+fn gradle_wrapper(root: &Path, manifest: &Manifest) -> bool {
+    let Some(parent) = manifest.path.parent() else {
+        return false;
+    };
+    parent.ancestors().any(|dir| {
+        let base = root.join(dir);
+        let local_file = |name: &str| {
+            fs::canonicalize(base.join(name)).ok().is_some_and(|path| {
+                path.starts_with(root)
+                    && fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() > 0)
+            })
+        };
+        let script = if cfg!(windows) {
+            "gradlew.bat"
+        } else {
+            "gradlew"
+        };
+        local_file(script)
+            && local_file("gradle/wrapper/gradle-wrapper.jar")
+            && local_file("gradle/wrapper/gradle-wrapper.properties")
+    })
+}
+
 fn installation_hint(kind: &str) -> bool {
     match kind {
         "java" => installed_in_env("JAVA_HOME", &["bin/javac", "bin/javac.exe"]),
-        "sdk" => ["ANDROID_HOME", "ANDROID_SDK_ROOT"].iter().any(|var| {
-            env::var_os(var).is_some_and(|base| {
-                let base = Path::new(&base);
-                base.is_absolute()
-                    && base.join("platforms").is_dir()
-                    && base.join("build-tools").is_dir()
-            })
-        }),
-        "ndk" => ["ANDROID_NDK_HOME", "ANDROID_NDK_ROOT", "NDK_HOME"]
-            .iter()
-            .any(|var| installed_in_env(var, &["ndk-build", "ndk-build.cmd"])),
         "unity" => installed_in_env(
             "UNITY_HOME",
             &[
@@ -282,17 +294,30 @@ fn with_probes(
     let mut checked = BTreeSet::new();
     for manifest in &report.manifests {
         for rule in rules(manifest) {
+            if rule.special == Some("sdk") && android_doctor::aosp_manifest(report, manifest) {
+                continue;
+            }
             // Global probes are cached; local wrappers are checked per project.
             let key = (manifest.kind, rule.label);
             let global = *available.entry(key).or_insert_with(|| {
                 rule.tools.iter().any(|tool| on_path(tool)) || rule.special.is_some_and(&hint)
             });
-            if global
-                || rule
-                    .wrappers
+            let configured = match rule.special {
+                Some("sdk") => android_doctor::configured_sdk(&report.root, manifest),
+                Some("ndk") => android_doctor::configured_ndk(&report.root, manifest),
+                _ if manifest.kind == "cmake" => {
+                    android_doctor::configured_cmake(&report.root, manifest)
+                }
+                _ => false,
+            };
+            let local = if manifest.kind == "gradle" && rule.label == "Gradle" {
+                gradle_wrapper(&report.root, manifest)
+            } else {
+                rule.wrappers
                     .iter()
                     .any(|name| local_wrapper(&report.root, manifest, name))
-            {
+            };
+            if global || configured || local {
                 continue;
             }
             if checked.insert(key) {
@@ -300,12 +325,21 @@ fn with_probes(
             }
         }
     }
-    missing.into_iter().map(|((kind, label), path)| Finding {
+    let mut findings: Vec<_> = missing.into_iter().map(|((kind, label), path)| Finding {
         level: "warning",
         code: "missing-tool",
         message: format!("{kind}: {label} not found on PATH or in supported local/toolchain locations; a custom installation may still work"),
         path: Some(path),
-    }).collect()
+    }).collect();
+    let extra = android_doctor::extra_findings(report, &on_path, &hint, |name| env::var(name).ok());
+    if extra
+        .iter()
+        .any(|f| f.message.contains("Android SDK installation not found"))
+    {
+        findings.retain(|f| !f.message.starts_with("android: Android SDK not found"));
+    }
+    findings.extend(extra);
+    findings
 }
 
 #[cfg(test)]
@@ -386,7 +420,22 @@ mod tests {
         let temp = Temp::new();
         fs::create_dir(temp.0.join("app")).unwrap();
         fs::write(temp.0.join("app/build.gradle"), "plugins {}").unwrap();
-        fs::write(temp.0.join("gradlew"), "THIS MUST NEVER RUN").unwrap();
+        fs::write(
+            temp.0.join(if cfg!(windows) {
+                "gradlew.bat"
+            } else {
+                "gradlew"
+            }),
+            "THIS MUST NEVER RUN",
+        )
+        .unwrap();
+        fs::create_dir_all(temp.0.join("gradle/wrapper")).unwrap();
+        fs::write(temp.0.join("gradle/wrapper/gradle-wrapper.jar"), "jar").unwrap();
+        fs::write(
+            temp.0.join("gradle/wrapper/gradle-wrapper.properties"),
+            "distributionUrl=example",
+        )
+        .unwrap();
         fs::write(temp.0.join("pom.xml"), "<project/>").unwrap();
         fs::write(temp.0.join("mvnw"), "THIS MUST NEVER RUN").unwrap();
         fs::write(temp.0.join("demo.pro"), "QMAKE_CXXFLAGS += -Wall").unwrap();
@@ -408,7 +457,9 @@ mod tests {
         fs::write(temp.0.join("app/AndroidManifest.xml"), "<manifest/>").unwrap();
         fs::write(temp.0.join("Android.mk"), "").unwrap();
         fs::write(temp.0.join("Application.mk"), "").unwrap();
-        fs::write(temp.0.join("Android.bp"), "").unwrap();
+        fs::create_dir(temp.0.join("aosp")).unwrap();
+        fs::write(temp.0.join("aosp/Android.bp"), "").unwrap();
+        fs::write(temp.0.join("aosp/AndroidManifest.xml"), "<manifest/>").unwrap();
         let report = scan(&temp.0).unwrap();
         let result = with_probes(&report, |_| false, |_| false);
         assert_eq!(result.len(), 3, "{result:?}");
@@ -421,6 +472,132 @@ mod tests {
         let result = with_probes(&report, |_| false, |name| matches!(name, "sdk" | "ndk"));
         assert_eq!(result.len(), 1);
         assert!(result[0].message.contains("AOSP"));
+    }
+
+    fn fixture_file(root: &Path, path: &str, value: &str) {
+        let file = root.join(path);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, value).unwrap();
+    }
+
+    #[test]
+    fn dsu_bridge_regression_real_wrapper_but_missing_sdk_and_cross_compiler() {
+        let temp = Temp::new();
+        fixture_file(
+            &temp.0,
+            "app/build.gradle",
+            "plugins { id 'com.android.application' }\nandroid { compileSdk 34 }",
+        );
+        fixture_file(&temp.0, "app/src/main/AndroidManifest.xml", "<manifest/>");
+        fixture_file(
+            &temp.0,
+            "Makefile",
+            "ANDROID_CC ?= aarch64-linux-android-clang\nCC := $(ANDROID_CC)\n",
+        );
+        fixture_file(
+            &temp.0,
+            if cfg!(windows) {
+                "gradlew.bat"
+            } else {
+                "gradlew"
+            },
+            "never run",
+        );
+        fixture_file(&temp.0, "gradle/wrapper/gradle-wrapper.jar", "jar");
+        fixture_file(
+            &temp.0,
+            "gradle/wrapper/gradle-wrapper.properties",
+            "distributionUrl=example",
+        );
+        let report = scan(&temp.0).unwrap();
+        let findings = with_probes(
+            &report,
+            |name| matches!(name, "make" | "javac" | "aapt2" | "sdkmanager"),
+            |_| false,
+        );
+        assert!(
+            findings.iter().any(|f| f.message.contains("Android SDK")),
+            "{findings:?}"
+        );
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.message.contains("aarch64-linux-android-clang")),
+            "{findings:?}"
+        );
+        assert!(
+            !findings
+                .iter()
+                .any(|f| f.message.contains("Gradle not found")
+                    || f.message.contains("externalNativeBuild")),
+            "{findings:?}"
+        );
+    }
+
+    #[test]
+    fn incomplete_gradle_wrapper_is_not_a_global_gradle_substitute() {
+        let temp = Temp::new();
+        fixture_file(&temp.0, "build.gradle.kts", "plugins {}");
+        fixture_file(
+            &temp.0,
+            if cfg!(windows) {
+                "gradlew.bat"
+            } else {
+                "gradlew"
+            },
+            "never run",
+        );
+        let report = scan(&temp.0).unwrap();
+        let findings = with_probes(&report, |_| false, |name| name == "java");
+        assert_eq!(findings.len(), 1);
+        assert!(findings[0].message.contains("Gradle"));
+        fixture_file(&temp.0, "gradle/wrapper/gradle-wrapper.jar", "jar");
+        let findings = with_probes(&report, |_| false, |name| name == "java");
+        assert_eq!(findings.len(), 1);
+        fixture_file(
+            &temp.0,
+            "gradle/wrapper/gradle-wrapper.properties",
+            "distributionUrl=example",
+        );
+        assert!(with_probes(&report, |_| false, |name| name == "java").is_empty());
+    }
+
+    #[test]
+    fn modern_native_build_legacy_ant_and_non_native_android() {
+        let temp = Temp::new();
+        fixture_file(&temp.0, "android/build.gradle.kts", "plugins { id(\"com.android.library\") }; android { compileSdk = 34; externalNativeBuild { cmake { path = file(\"CMakeLists.txt\") } } }");
+        fixture_file(&temp.0, "legacy/build.xml", "<project/>");
+        fixture_file(&temp.0, "legacy/project.properties", "target=android-19");
+        fixture_file(&temp.0, "legacy/AndroidManifest.xml", "<manifest/>");
+        fixture_file(&temp.0, "aosp/Android.bp", "");
+        fixture_file(&temp.0, "aosp/AndroidManifest.xml", "<manifest/>");
+        fixture_file(
+            &temp.0,
+            "pure/build.gradle",
+            "plugins { id 'com.android.application' } // externalNativeBuild { cmake {} }",
+        );
+        fixture_file(&temp.0, "Makefile", "CC := clang");
+        let report = scan(&temp.0).unwrap();
+        let findings = with_probes(
+            &report,
+            |name| matches!(name, "ant" | "java" | "make" | "gradle"),
+            |_| false,
+        );
+        assert!(findings
+            .iter()
+            .any(|f| f.message.contains("externalNativeBuild") && f.message.contains("NDK")));
+        assert!(findings
+            .iter()
+            .any(|f| f.message.contains("CMake not found for Android")));
+        assert!(findings
+            .iter()
+            .any(|f| f.message.contains("legacy Android build")));
+        assert!(!findings.iter().any(|f| f.path.as_deref()
+            == Some(Path::new("aosp/AndroidManifest.xml"))
+            || f.message.contains("declared Android cross-compiler")));
+        assert!(!findings.iter().any(|f| f.path.as_deref()
+            == Some(Path::new("pure/build.gradle"))
+            && f.message.contains("NDK")));
     }
 
     #[cfg(unix)]

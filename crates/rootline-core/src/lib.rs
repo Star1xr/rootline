@@ -1,4 +1,5 @@
 //! Read-only repository inspection. Never executes project code or contacts a network.
+mod android_doctor;
 mod doctor_tools;
 
 use ignore::{WalkBuilder, WalkState};
