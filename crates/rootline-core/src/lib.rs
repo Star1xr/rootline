@@ -135,12 +135,13 @@ pub fn doctor(report: &Report) -> Diagnosis {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use std::{sync::atomic::{AtomicU64, Ordering}, time::{SystemTime, UNIX_EPOCH}};
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
     struct Temp(PathBuf);
     impl Temp {
         fn new() -> Self {
-            let path = env::temp_dir().join(format!("rootline-test-{}-{}", std::process::id(), SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
-            fs::create_dir_all(&path).unwrap();
+            let path = env::temp_dir().join(format!("rootline-test-{}-{}-{}", std::process::id(), SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos(), NEXT_TEMP.fetch_add(1, Ordering::Relaxed)));
+            fs::create_dir(&path).unwrap();
             Self(path)
         }
     }
@@ -162,7 +163,7 @@ mod tests {
         let temp = Temp::new();
         fs::write(temp.0.join("Cargo.toml"), "[not valid").unwrap();
         let d = doctor(&scan(&temp.0).unwrap());
-        assert!(d.findings.iter().any(|f| f.code == "invalid-cargo-manifest"));
+        assert!(d.findings.iter().any(|f| f.code == "invalid-cargo-manifest"), "unexpected diagnostics: {:?}", d.findings);
     }
     #[test]
     fn scan_honors_gitignore() {
