@@ -1,4 +1,4 @@
-# Rootline
+# <img src="assets/rootline-icon.svg" width="40" height="40" alt="" /> Rootline
 
 Rootline is a command-line tool for inspecting unfamiliar repositories. Run it in a project directory to see what's there, which build systems it uses and which tools you might be missing.
 
