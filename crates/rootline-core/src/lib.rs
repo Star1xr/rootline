@@ -65,6 +65,61 @@ fn language(path: &Path) -> Option<&'static str> {
         _ => None,
     }
 }
+fn manifest_kind(path: &Path) -> Option<&'static str> {
+    let name = path.file_name()?.to_str()?;
+    match name {
+        "Cargo.toml" => Some("cargo"),
+        "CMakeLists.txt" => Some("cmake"),
+        "package.json" => Some("npm"),
+        "pyproject.toml" | "setup.py" | "setup.cfg" | "requirements.txt" | "Pipfile" => {
+            Some("python")
+        }
+        "build.gradle" | "build.gradle.kts" | "settings.gradle" | "settings.gradle.kts" => {
+            Some("gradle")
+        }
+        "AndroidManifest.xml" | "Android.mk" | "Application.mk" | "Android.bp" => Some("android"),
+        "Makefile" | "makefile" | "GNUmakefile" => Some("make"),
+        "pom.xml" => Some("maven"),
+        "meson.build" => Some("meson"),
+        "configure.ac" | "configure.in" | "Makefile.am" => Some("autotools"),
+        "WORKSPACE" | "WORKSPACE.bazel" | "MODULE.bazel" | "BUILD" | "BUILD.bazel" => Some("bazel"),
+        "SConstruct" | "SConscript" => Some("scons"),
+        "xmake.lua" => Some("xmake"),
+        "build.ninja" => Some("ninja"),
+        "go.mod" | "go.work" => Some("go"),
+        "Gemfile" => Some("ruby"),
+        "composer.json" => Some("composer"),
+        "pubspec.yaml" => Some("dart"),
+        "Package.swift" => Some("swift"),
+        "Podfile" => Some("cocoapods"),
+        "project.pbxproj" => Some("xcode"),
+        "mix.exs" => Some("elixir"),
+        "rebar.config" => Some("erlang"),
+        "build.sbt" => Some("sbt"),
+        "deps.edn" | "project.clj" => Some("clojure"),
+        "cabal.project" | "stack.yaml" => Some("haskell"),
+        "dune-project" => Some("ocaml"),
+        "build.zig" | "build.zig.zon" => Some("zig"),
+        "dub.json" | "dub.sdl" => Some("dub"),
+        "Project.toml" | "JuliaProject.toml" => Some("julia"),
+        "deno.json" | "deno.jsonc" => Some("deno"),
+        "project.godot" => Some("godot"),
+        "ProjectVersion.txt" if path.parent().and_then(Path::file_name).and_then(|s| s.to_str()) == Some("ProjectSettings") => {
+            Some("unity")
+        }
+        _ => match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
+            "sln" | "slnx" | "csproj" | "fsproj" | "vbproj" => Some("dotnet"),
+            "gemspec" => Some("ruby"),
+            "cabal" => Some("haskell"),
+            "nimble" => Some("nim"),
+            "rockspec" => Some("luarocks"),
+            "uproject" | "uplugin" => Some("unreal"),
+            "pro" | "pri" => Some("qmake"),
+            _ => None,
+        },
+    }
+}
+
 fn inspect_manifest(root: &Path, path: &Path, kind: &'static str) -> Manifest {
     use std::io::Read;
     let mut result = Manifest {
@@ -196,13 +251,7 @@ pub fn scan_with_threads(path: &Path, threads: usize) -> io::Result<Report> {
                         return WalkState::Continue;
                     }
                     let path = entry.path();
-                    let kind = match entry.file_name().to_str() {
-                        Some("Cargo.toml") => Some("cargo"),
-                        Some("CMakeLists.txt") => Some("cmake"),
-                        Some("package.json") => Some("npm"),
-                        Some("pyproject.toml") => Some("python"),
-                        _ => None,
-                    };
+                    let kind = manifest_kind(path);
                     let record = FileRecord {
                         bytes: entry.metadata().map_or(0, |meta| meta.len()),
                         language: language(path),
@@ -381,6 +430,49 @@ mod tests {
         assert_eq!(r.manifests[0].kind, "cargo");
         assert_eq!(r.manifests[0].package.as_deref(), Some("test"));
         assert_eq!(r.manifests[0].dependencies, Some(0));
+    }
+    #[test]
+    fn scan_detects_android_gradle_and_make_project_markers() {
+        let temp = Temp::new();
+        fs::create_dir_all(temp.0.join("app/src/main")).unwrap();
+        for name in ["Makefile", "settings.gradle", "build.gradle.kts", "app/build.gradle", "app/src/main/AndroidManifest.xml"] {
+            fs::write(temp.0.join(name), "").unwrap();
+        }
+        fs::create_dir_all(temp.0.join("app/build")).unwrap();
+        fs::write(temp.0.join("app/build/AndroidManifest.xml"), "").unwrap();
+        let report = scan(&temp.0).unwrap();
+        assert_eq!(report.manifests.len(), 5);
+        assert_eq!(report.manifests.iter().filter(|m| m.kind == "gradle").count(), 3);
+        assert!(report.manifests.iter().any(|m| m.kind == "android"));
+        assert!(report.manifests.iter().any(|m| m.kind == "make"));
+    }
+    #[test]
+    fn recognizes_project_markers_without_guessing_from_source_files() {
+        for (name, kind) in [
+            ("Cargo.toml", "cargo"), ("CMakeLists.txt", "cmake"),
+            ("package.json", "npm"), ("requirements.txt", "python"),
+            ("pom.xml", "maven"), ("meson.build", "meson"),
+            ("configure.ac", "autotools"), ("MODULE.bazel", "bazel"),
+            ("SConstruct", "scons"), ("xmake.lua", "xmake"),
+            ("build.ninja", "ninja"), ("go.mod", "go"), ("Gemfile", "ruby"),
+            ("composer.json", "composer"), ("pubspec.yaml", "dart"),
+            ("Package.swift", "swift"), ("Podfile", "cocoapods"),
+            ("Demo.xcodeproj/project.pbxproj", "xcode"), ("mix.exs", "elixir"),
+            ("rebar.config", "erlang"), ("build.sbt", "sbt"),
+            ("deps.edn", "clojure"), ("stack.yaml", "haskell"),
+            ("dune-project", "ocaml"), ("build.zig", "zig"), ("dub.json", "dub"),
+            ("Project.toml", "julia"), ("deno.jsonc", "deno"),
+            ("project.godot", "godot"), ("ProjectSettings/ProjectVersion.txt", "unity"),
+            ("Example.csproj", "dotnet"), ("demo.gemspec", "ruby"),
+            ("demo.cabal", "haskell"), ("demo.nimble", "nim"),
+            ("demo.rockspec", "luarocks"), ("demo.uproject", "unreal"),
+            ("demo.pro", "qmake"),
+        ] {
+            assert_eq!(manifest_kind(Path::new(name)), Some(kind), "{name}");
+        }
+        for name in ["build.gradle.backup", "main.kt", "AndroidManifest.xml.bak", "ProjectVersion.txt", "hello.java"] {
+            assert_eq!(manifest_kind(Path::new(name)), None, "{name}");
+        }
     }
     #[test]
     fn parallel_results_match_single_thread() {
