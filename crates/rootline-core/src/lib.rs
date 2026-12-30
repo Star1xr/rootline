@@ -1,4 +1,6 @@
 //! Read-only repository inspection. Never executes project code or contacts a network.
+mod doctor_tools;
+
 use ignore::{WalkBuilder, WalkState};
 use serde::Serialize;
 use std::{
@@ -534,6 +536,7 @@ fn executable_on_path(name: &str) -> bool {
             vec![
                 dir.join(format!("{name}.exe")),
                 dir.join(format!("{name}.cmd")),
+                dir.join(format!("{name}.bat")),
             ]
         } else {
             vec![dir.join(name)]
@@ -558,26 +561,7 @@ fn executable_on_path(name: &str) -> bool {
     })
 }
 pub fn doctor(report: &Report) -> Diagnosis {
-    let mut findings = Vec::new();
-    for (kind, tools) in [
-        ("cargo", &["rustc", "cargo"][..]),
-        ("cmake", &["cmake"][..]),
-        ("npm", &["node", "npm"][..]),
-    ] {
-        if !report.manifests.iter().any(|m| m.kind == kind) {
-            continue;
-        }
-        for &tool in tools {
-            if !executable_on_path(tool) {
-                findings.push(Finding {
-                    level: "warning",
-                    code: "missing-tool",
-                    message: format!("{tool} is not available on PATH"),
-                    path: None,
-                });
-            }
-        }
-    }
+    let mut findings = doctor_tools::findings(report);
     for manifest in &report.manifests {
         if let Some(code) = manifest.diagnostic {
             let (level, message) = match code {
@@ -633,9 +617,9 @@ mod tests {
         time::{SystemTime, UNIX_EPOCH},
     };
     static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
-    struct Temp(PathBuf);
+    pub(super) struct Temp(pub(super) PathBuf);
     impl Temp {
-        fn new() -> Self {
+        pub(super) fn new() -> Self {
             let path = env::temp_dir().join(format!(
                 "rootline-test-{}-{}-{}",
                 std::process::id(),
@@ -821,6 +805,7 @@ mod tests {
         assert_eq!(expected.len(), 50);
         assert_eq!(report.manifests.len(), 50);
         assert_eq!(actual, expected);
+        assert!(report.manifests.iter().all(doctor_tools::has_rules));
     }
     #[test]
     fn ambiguous_markers_require_evidence() {
