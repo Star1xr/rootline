@@ -50,6 +50,10 @@ const EXCLUDED: &[&str] = &[
     "build",
     "dist",
     ".rootline",
+    ".godot",
+    ".gradle",
+    ".dart_tool",
+    "__pycache__",
 ];
 fn language(path: &Path) -> Option<&'static str> {
     match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
@@ -104,7 +108,15 @@ fn manifest_kind(path: &Path) -> Option<&'static str> {
         "pubspec.yaml" => Some("dart"),
         "Package.swift" => Some("swift"),
         "Podfile" => Some("cocoapods"),
-        "project.pbxproj" => Some("xcode"),
+        "project.pbxproj"
+            if path
+                .parent()
+                .and_then(Path::extension)
+                .and_then(|s| s.to_str())
+                == Some("xcodeproj") =>
+        {
+            Some("xcode")
+        }
         "mix.exs" => Some("elixir"),
         "rebar.config" => Some("erlang"),
         "build.sbt" => Some("sbt"),
@@ -116,7 +128,13 @@ fn manifest_kind(path: &Path) -> Option<&'static str> {
         "Project.toml" | "JuliaProject.toml" => Some("julia"),
         "deno.json" | "deno.jsonc" => Some("deno"),
         "project.godot" => Some("godot"),
-        "ProjectVersion.txt" if path.parent().and_then(Path::file_name).and_then(|s| s.to_str()) == Some("ProjectSettings") => {
+        "ProjectVersion.txt"
+            if path
+                .parent()
+                .and_then(Path::file_name)
+                .and_then(|s| s.to_str())
+                == Some("ProjectSettings") =>
+        {
             Some("unity")
         }
         _ => match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
@@ -134,24 +152,202 @@ fn manifest_kind(path: &Path) -> Option<&'static str> {
 
 // .pro/.pri are also used by Android shrinker rules and other tools.
 fn has_qmake_marker(data: &str) -> bool {
-    data.lines().any(|line| {
+    data.trim_start_matches('\u{feff}').lines().any(|line| {
         let line = line.trim();
         if line.starts_with('#') || line.starts_with('-') {
             return false;
         }
-        if line.starts_with("include(") || line.starts_with("load(") {
-            return true;
+        // qmake permits conditional scopes such as unix:SOURCES += main.cpp.
+        if let Some((lhs, _)) = line.split_once('=') {
+            let key = lhs
+                .rsplit_once(':')
+                .map_or(lhs, |(_, tail)| tail)
+                .trim()
+                .trim_end_matches(['+', '-', '*', '~'])
+                .trim();
+            if key.starts_with("QMAKE_")
+                || matches!(
+                    key,
+                    "TEMPLATE"
+                        | "QT"
+                        | "CONFIG"
+                        | "TARGET"
+                        | "SOURCES"
+                        | "HEADERS"
+                        | "FORMS"
+                        | "RESOURCES"
+                        | "SUBDIRS"
+                        | "INCLUDEPATH"
+                        | "LIBS"
+                        | "DEFINES"
+                        | "DESTDIR"
+                        | "OBJECTS_DIR"
+                        | "MOC_DIR"
+                        | "UI_DIR"
+                        | "RCC_DIR"
+                        | "PKGCONFIG"
+                        | "DEPENDPATH"
+                        | "VPATH"
+                        | "PRE_TARGETDEPS"
+                        | "POST_TARGETDEPS"
+                )
+            {
+                return true;
+            }
         }
-        let Some((lhs, _)) = line.split_once('=') else {
+        // Include-only .pri files are common. Require evidence of qmake rather
+        // than treating arbitrary include()/load() calls as a Qt project.
+        let call = if let Some((head, tail)) = line.split_once('(') {
+            // Scope separators before the call are meaningful; a colon in the
+            // included filename (e.g. C:/...) is not.
+            let head = head.rsplit_once(':').map_or(head, |(_, v)| v).trim();
+            (head, tail)
+        } else {
             return false;
         };
-        let key = lhs.trim().trim_end_matches(|c: char| matches!(c, '+' | '-' | '*' | '~')).trim();
-        matches!(
-            key,
-            "TEMPLATE" | "QT" | "CONFIG" | "TARGET" | "SOURCES" | "HEADERS"
-                | "FORMS" | "RESOURCES" | "SUBDIRS" | "INCLUDEPATH" | "LIBS" | "DEFINES"
-        )
+        if call.0 == "include" {
+            return call.1.contains(".pri") || call.1.contains(".pro") || call.1.contains("$$");
+        }
+        if call.0 == "load" {
+            let arg = call.1.trim_start();
+            return arg.starts_with("qt")
+                || arg.starts_with("qmake")
+                || arg.starts_with("configure");
+        }
+        false
     })
+}
+
+// A handful of generic filenames are used by unrelated tools and documents.
+// Restrict content checks to these ambiguous markers; canonical names such as
+// Cargo.toml or AndroidManifest.xml still surface even when malformed.
+fn xml_project_root(mut data: &str) -> bool {
+    data = data.trim_start_matches('\u{feff}');
+    loop {
+        data = data.trim_start();
+        if let Some(rest) = data.strip_prefix("<?") {
+            let Some((_, tail)) = rest.split_once("?>") else {
+                return false;
+            };
+            data = tail;
+        } else if let Some(rest) = data.strip_prefix("<!--") {
+            let Some((_, tail)) = rest.split_once("-->") else {
+                return false;
+            };
+            data = tail;
+        } else {
+            break;
+        }
+    }
+    data.strip_prefix("<project").is_some_and(|tail| {
+        tail.starts_with('>') || tail.starts_with('/') || tail.starts_with(char::is_whitespace)
+    })
+}
+
+fn has_bazel_marker(data: &str) -> bool {
+    data.trim_start_matches('\u{feff}').lines().any(|line| {
+        let line = line.trim_start();
+        if line.starts_with('#') {
+            return false;
+        }
+        let Some((head, _)) = line.split_once('(') else {
+            return false;
+        };
+        let head = head.trim();
+        !head.is_empty()
+            && head
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            && head
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
+    })
+}
+
+fn empty_workspace(data: &str) -> bool {
+    data.trim_start_matches('\u{feff}')
+        .lines()
+        .all(|line| line.trim().is_empty() || line.trim_start().starts_with('#'))
+}
+
+fn valid_workspace_marker(root: &Path, path: &Path) -> bool {
+    use std::io::Read;
+    if !fs::symlink_metadata(path).is_ok_and(|m| m.is_file())
+        || !path.canonicalize().is_ok_and(|p| p.starts_with(root))
+    {
+        return false;
+    }
+    let mut data = String::new();
+    fs::File::open(path)
+        .and_then(|f| f.take(1024 * 1024 + 1).read_to_string(&mut data))
+        .is_ok_and(|size| size <= 1024 * 1024)
+        && (empty_workspace(&data) || has_bazel_marker(&data))
+}
+
+fn bazel_context(root: &Path, path: &Path) -> bool {
+    path.parent()
+        .into_iter()
+        .flat_map(Path::ancestors)
+        .take_while(|p| p.starts_with(root))
+        .any(|dir| {
+            let explicit = ["MODULE.bazel", "WORKSPACE.bazel", "BUILD.bazel", ".bazelrc"]
+                .iter()
+                .any(|name| {
+                    let marker = dir.join(name);
+                    marker != path && fs::symlink_metadata(&marker).is_ok_and(|m| m.is_file())
+                });
+            let workspace = dir.join("WORKSPACE");
+            explicit || (workspace != path && valid_workspace_marker(root, &workspace))
+        })
+}
+
+fn is_ambiguous_marker(path: &Path, kind: &str) -> bool {
+    let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    kind == "qmake" || matches!(name, "build.xml" | "Project.toml" | "BUILD" | "WORKSPACE")
+}
+
+fn has_project_evidence(root: &Path, path: &Path, kind: &str, data: &str) -> bool {
+    if kind == "qmake" {
+        return has_qmake_marker(data);
+    }
+    match path.file_name().and_then(|s| s.to_str()).unwrap_or("") {
+        "build.xml" => xml_project_root(data),
+        "Project.toml" => {
+            // Julia projects and environments use these well-known TOML keys.
+            let data = data.trim_start_matches('\u{feff}');
+            data.parse::<toml::Value>().is_ok_and(|v| {
+                v.get("uuid").and_then(|v| v.as_str()).is_some_and(|id| {
+                    let parts: Vec<_> = id.split('-').collect();
+                    parts.len() == 5
+                        && parts
+                            .iter()
+                            .zip([8, 4, 4, 4, 12])
+                            .all(|(p, n)| p.len() == n && p.bytes().all(|b| b.is_ascii_hexdigit()))
+                }) || [
+                    "deps",
+                    "compat",
+                    "extras",
+                    "targets",
+                    "weakdeps",
+                    "extensions",
+                    "sources",
+                ]
+                .iter()
+                .any(|key| v.get(key).is_some_and(toml::Value::is_table))
+            }) || path.parent().is_some_and(|p| {
+                fs::symlink_metadata(p.join("Manifest.toml")).is_ok_and(|m| m.is_file())
+            })
+        }
+        "BUILD" | "WORKSPACE" => {
+            has_bazel_marker(data)
+                || bazel_context(root, path)
+                // An empty/comment-only WORKSPACE is a legitimate Bazel marker.
+                || (path.file_name().is_some_and(|n| n == "WORKSPACE")
+                    && empty_workspace(data))
+        }
+        _ => true,
+    }
 }
 
 fn inspect_manifest(root: &Path, path: &Path, kind: &'static str) -> Option<Manifest> {
@@ -186,17 +382,17 @@ fn inspect_manifest(root: &Path, path: &Path, kind: &'static str) -> Option<Mani
         String::from_utf8(bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
     })();
     let Ok(data) = data else {
-        if kind == "qmake" {
+        if is_ambiguous_marker(path, kind) {
             return None;
         }
         result.diagnostic = Some("unreadable-manifest");
         return Some(result);
     };
-    if kind == "qmake" && !has_qmake_marker(&data) {
+    if is_ambiguous_marker(path, kind) && !has_project_evidence(root, path, kind, &data) {
         return None;
     }
     if kind == "cargo" {
-        match data.parse::<toml::Value>() {
+        match data.trim_start_matches('\u{feff}').parse::<toml::Value>() {
             Ok(value) => {
                 let package = value.get("package");
                 result.package = package
@@ -269,6 +465,7 @@ pub fn scan_with_threads(path: &Path, threads: usize) -> io::Result<Report> {
         .threads(threads)
         .filter_entry(move |entry| {
             entry.path() == depth_root
+                || !entry.file_type().is_some_and(|t| t.is_dir())
                 || !EXCLUDED.contains(&entry.file_name().to_string_lossy().as_ref())
         })
         .build_parallel();
@@ -475,44 +672,249 @@ mod tests {
     fn scan_detects_android_gradle_and_make_project_markers() {
         let temp = Temp::new();
         fs::create_dir_all(temp.0.join("app/src/main")).unwrap();
-        for name in ["Makefile", "settings.gradle", "build.gradle.kts", "app/build.gradle", "app/src/main/AndroidManifest.xml"] {
+        for name in [
+            "Makefile",
+            "settings.gradle",
+            "build.gradle.kts",
+            "app/build.gradle",
+            "app/src/main/AndroidManifest.xml",
+        ] {
             fs::write(temp.0.join(name), "").unwrap();
         }
         fs::create_dir_all(temp.0.join("app/build")).unwrap();
         fs::write(temp.0.join("app/build/AndroidManifest.xml"), "").unwrap();
         let report = scan(&temp.0).unwrap();
         assert_eq!(report.manifests.len(), 5);
-        assert_eq!(report.manifests.iter().filter(|m| m.kind == "gradle").count(), 3);
+        assert_eq!(
+            report
+                .manifests
+                .iter()
+                .filter(|m| m.kind == "gradle")
+                .count(),
+            3
+        );
         assert!(report.manifests.iter().any(|m| m.kind == "android"));
         assert!(report.manifests.iter().any(|m| m.kind == "make"));
     }
     #[test]
     fn recognizes_project_markers_without_guessing_from_source_files() {
         for (name, kind) in [
-            ("Cargo.toml", "cargo"), ("CMakeLists.txt", "cmake"),
-            ("package.json", "npm"), ("requirements.txt", "python"),
-            ("pom.xml", "maven"), ("meson.build", "meson"),
-            ("configure.ac", "autotools"), ("MODULE.bazel", "bazel"),
-            ("SConstruct", "scons"), ("xmake.lua", "xmake"),
-            ("build.ninja", "ninja"), ("go.mod", "go"), ("Gemfile", "ruby"),
-            ("composer.json", "composer"), ("pubspec.yaml", "dart"),
-            ("Package.swift", "swift"), ("Podfile", "cocoapods"),
-            ("Demo.xcodeproj/project.pbxproj", "xcode"), ("mix.exs", "elixir"),
-            ("rebar.config", "erlang"), ("build.sbt", "sbt"),
-            ("deps.edn", "clojure"), ("stack.yaml", "haskell"),
-            ("dune-project", "ocaml"), ("build.zig", "zig"), ("dub.json", "dub"),
-            ("Project.toml", "julia"), ("deno.jsonc", "deno"),
-            ("project.godot", "godot"), ("ProjectSettings/ProjectVersion.txt", "unity"),
-            ("Example.csproj", "dotnet"), ("demo.gemspec", "ruby"),
-            ("demo.cabal", "haskell"), ("demo.nimble", "nim"),
-            ("demo.rockspec", "luarocks"), ("demo.uproject", "unreal"),
+            ("Cargo.toml", "cargo"),
+            ("CMakeLists.txt", "cmake"),
+            ("package.json", "npm"),
+            ("requirements.txt", "python"),
+            ("pom.xml", "maven"),
+            ("meson.build", "meson"),
+            ("configure.ac", "autotools"),
+            ("MODULE.bazel", "bazel"),
+            ("SConstruct", "scons"),
+            ("xmake.lua", "xmake"),
+            ("build.ninja", "ninja"),
+            ("go.mod", "go"),
+            ("Gemfile", "ruby"),
+            ("composer.json", "composer"),
+            ("pubspec.yaml", "dart"),
+            ("Package.swift", "swift"),
+            ("Podfile", "cocoapods"),
+            ("Demo.xcodeproj/project.pbxproj", "xcode"),
+            ("mix.exs", "elixir"),
+            ("rebar.config", "erlang"),
+            ("build.sbt", "sbt"),
+            ("deps.edn", "clojure"),
+            ("stack.yaml", "haskell"),
+            ("dune-project", "ocaml"),
+            ("build.zig", "zig"),
+            ("dub.json", "dub"),
+            ("Project.toml", "julia"),
+            ("deno.jsonc", "deno"),
+            ("project.godot", "godot"),
+            ("ProjectSettings/ProjectVersion.txt", "unity"),
+            ("Example.csproj", "dotnet"),
+            ("demo.gemspec", "ruby"),
+            ("demo.cabal", "haskell"),
+            ("demo.nimble", "nim"),
+            ("demo.rockspec", "luarocks"),
+            ("demo.uproject", "unreal"),
             ("demo.pro", "qmake"),
         ] {
             assert_eq!(manifest_kind(Path::new(name)), Some(kind), "{name}");
         }
-        for name in ["build.gradle.backup", "main.kt", "AndroidManifest.xml.bak", "ProjectVersion.txt", "hello.java"] {
+        for name in [
+            "build.gradle.backup",
+            "main.kt",
+            "AndroidManifest.xml.bak",
+            "ProjectVersion.txt",
+            "hello.java",
+        ] {
             assert_eq!(manifest_kind(Path::new(name)), None, "{name}");
         }
+    }
+    #[test]
+    fn all_fifty_project_types_are_discovered() {
+        let temp = Temp::new();
+        let markers = [
+            ("Cargo.toml", "cargo", "[workspace]"),
+            ("CMakeLists.txt", "cmake", "project(example)"),
+            ("package.json", "npm", "{}"),
+            ("pyproject.toml", "python", "[project]"),
+            ("build.gradle.kts", "gradle", "plugins {}"),
+            ("app/src/main/AndroidManifest.xml", "android", "<manifest/>"),
+            ("Makefile", "make", "all:"),
+            ("pom.xml", "maven", "<project/>"),
+            ("meson.build", "meson", "project('demo')"),
+            ("configure.ac", "autotools", ""),
+            ("MODULE.bazel", "bazel", ""),
+            ("SConstruct", "scons", ""),
+            ("xmake.lua", "xmake", ""),
+            ("wscript", "waf", ""),
+            ("premake5.lua", "premake", ""),
+            ("build.xml", "ant", "<project/>"),
+            ("platformio.ini", "platformio", ""),
+            ("west.yml", "west", ""),
+            ("gleam.toml", "gleam", ""),
+            ("elm.json", "elm", "{}"),
+            ("shard.yml", "crystal", ""),
+            ("v.mod", "v", ""),
+            ("fpm.toml", "fpm", ""),
+            ("rescript.json", "rescript", "{}"),
+            ("haxelib.json", "haxe", "{}"),
+            ("build.ninja", "ninja", ""),
+            ("go.mod", "go", "module demo"),
+            ("Gemfile", "ruby", ""),
+            ("composer.json", "composer", "{}"),
+            ("pubspec.yaml", "dart", ""),
+            ("Package.swift", "swift", ""),
+            ("Podfile", "cocoapods", ""),
+            ("Demo.xcodeproj/project.pbxproj", "xcode", ""),
+            ("mix.exs", "elixir", ""),
+            ("rebar.config", "erlang", ""),
+            ("build.sbt", "sbt", ""),
+            ("deps.edn", "clojure", ""),
+            ("stack.yaml", "haskell", ""),
+            ("dune-project", "ocaml", ""),
+            ("build.zig", "zig", ""),
+            ("dub.json", "dub", "{}"),
+            ("Project.toml", "julia", "[deps]"),
+            ("deno.json", "deno", "{}"),
+            ("project.godot", "godot", ""),
+            (
+                "ProjectSettings/ProjectVersion.txt",
+                "unity",
+                "m_EditorVersion: 6000.0",
+            ),
+            ("Demo.csproj", "dotnet", "<Project/>"),
+            ("demo.nimble", "nim", ""),
+            ("demo.rockspec", "luarocks", ""),
+            ("demo.uproject", "unreal", "{}"),
+            ("demo.pro", "qmake", "QMAKE_CXXFLAGS += -Wall"),
+        ];
+        for (index, (name, _, data)) in markers.iter().enumerate() {
+            let file = temp.0.join(format!("fixture-{index}")).join(name);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, data).unwrap();
+        }
+        let report = scan(&temp.0).unwrap();
+        let expected: std::collections::BTreeSet<_> =
+            markers.iter().map(|(_, kind, _)| *kind).collect();
+        let actual: std::collections::BTreeSet<_> =
+            report.manifests.iter().map(|m| m.kind).collect();
+        assert_eq!(expected.len(), 50);
+        assert_eq!(report.manifests.len(), 50);
+        assert_eq!(actual, expected);
+    }
+    #[test]
+    fn ambiguous_markers_require_evidence() {
+        let temp = Temp::new();
+        for (dir, files) in [
+            (
+                "valid",
+                vec![
+                    (
+                        "ui.pro",
+                        "\u{feff}# comment\r\nunix:SOURCES += main.cpp\r\n",
+                    ),
+                    ("shared.pri", "include(C:/src/common.pri)"),
+                    (
+                        "Project.toml",
+                        "[deps]\nExample = \"12345678-1234-1234-1234-123456789abc\"",
+                    ),
+                    (
+                        "build.xml",
+                        "<?xml version=\"1.0\"?><!-- Ant --><project name=\"demo\"/>",
+                    ),
+                    ("BUILD", "cc_library(name=\"demo\")"),
+                ],
+            ),
+            (
+                "invalid",
+                vec![
+                    (
+                        "proguard-rules.pro",
+                        "# Android rules\n-keep class example.** { *; }",
+                    ),
+                    ("script.pro", "include(foo)\nload(data)"),
+                    ("Project.toml", "[general]\nname=\"Unrelated\""),
+                    ("build.xml", "<!-- <project> --><configuration/>"),
+                    ("BUILD", "Instructions for building this software"),
+                    ("WORKSPACE", "Workspace instructions"),
+                ],
+            ),
+        ] {
+            let folder = temp.0.join(dir);
+            fs::create_dir_all(&folder).unwrap();
+            for (name, contents) in files {
+                fs::write(folder.join(name), contents).unwrap();
+            }
+        }
+        let report = scan(&temp.0).unwrap();
+        let kinds: Vec<_> = report.manifests.iter().map(|m| m.kind).collect();
+        assert_eq!(kinds.len(), 5, "{:?}", report.manifests);
+        assert_eq!(kinds.iter().filter(|&&k| k == "qmake").count(), 2);
+        for kind in ["julia", "ant", "bazel"] {
+            assert!(kinds.contains(&kind), "missing {kind}");
+        }
+        assert!(report.manifests.iter().all(|m| m.path.starts_with("valid")));
+    }
+    #[test]
+    fn bazel_empty_build_in_workspace_and_xcode_context() {
+        let temp = Temp::new();
+        fs::create_dir_all(temp.0.join("repo/sub")).unwrap();
+        fs::create_dir_all(temp.0.join("Demo.xcodeproj")).unwrap();
+        fs::write(temp.0.join("repo/WORKSPACE"), "# Bazel workspace\n").unwrap();
+        fs::write(temp.0.join("repo/sub/BUILD"), "").unwrap();
+        fs::write(temp.0.join("Demo.xcodeproj/project.pbxproj"), "// project").unwrap();
+        fs::write(temp.0.join("project.pbxproj"), "unrelated").unwrap();
+        let report = scan(&temp.0).unwrap();
+        assert_eq!(
+            report
+                .manifests
+                .iter()
+                .filter(|m| m.kind == "bazel")
+                .count(),
+            2
+        );
+        assert_eq!(
+            report
+                .manifests
+                .iter()
+                .filter(|m| m.kind == "xcode")
+                .count(),
+            1
+        );
+    }
+    #[test]
+    fn generated_directories_are_skipped_but_same_named_files_are_counted() {
+        let temp = Temp::new();
+        for folder in [".godot", ".gradle", ".dart_tool", "__pycache__"] {
+            fs::create_dir(temp.0.join(folder)).unwrap();
+            fs::write(temp.0.join(folder).join("package.json"), "{}").unwrap();
+        }
+        fs::write(temp.0.join("build"), "standalone file").unwrap();
+        fs::write(temp.0.join("project.godot"), "config_version=5").unwrap();
+        let report = scan(&temp.0).unwrap();
+        assert_eq!(report.files, 2);
+        assert_eq!(report.manifests.len(), 1);
+        assert_eq!(report.manifests[0].kind, "godot");
     }
     #[test]
     fn parallel_results_match_single_thread() {

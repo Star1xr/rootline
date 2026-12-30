@@ -17,7 +17,7 @@ Current foundation: bounded parallel repository scanning, manifest discovery, Ca
 
 ### Supported project markers
 
-Rootline detects build and project manifests by filename or well-known extension. Cargo metadata is parsed; qmake candidates require recognizable qmake syntax (so Android ProGuard rules are not flagged as qmake projects). Other formats are detected, not executed or fully parsed.
+Rootline detects build and project manifests by filename or well-known extension. Cargo metadata is parsed; ambiguous qmake, Ant build.xml, Julia Project.toml and bare Bazel markers require recognizable project evidence. Xcode markers must be inside an .xcodeproj directory. Other formats are detected, not executed or fully parsed. Generated Godot, Gradle, Dart and Python cache folders are skipped.
 
 | Ecosystem | Recognized markers |
 | --- | --- |
@@ -43,4 +43,4 @@ rootline --help
 
 Planned: incremental indexing and benchmarks, dependency graph, symbol search, change-impact analysis, CI checks, optional local MCP, and Cargo/npm/npx distribution. Package names and availability are not confirmed yet.
 
-Version **0.1.1** is an early development snapshot, not a stable release.
+Version **0.1.2** is an early development snapshot, not a stable release.
