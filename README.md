@@ -15,6 +15,18 @@ cargo run -p rootline -- doctor --path .
 
 Current foundation: bounded parallel repository scanning, manifest discovery, Cargo package/dependency summaries, language file counts, PATH checks, Cargo TOML validation and versioned JSON output. Ignores common generated directories, respects ignore rules, and does not follow symlinks or execute project scripts.
 
+### Supported project markers
+
+Rootline detects build and project manifests by filename or well-known extension. Cargo metadata is parsed; other formats are detected, not executed or fully parsed.
+
+| Ecosystem | Recognized markers |
+| --- | --- |
+| Rust, C/C++ | Cargo, CMake, Make, Meson, Autotools, Bazel, SCons, Xmake, Ninja, qmake |
+| JVM / Android | Gradle (Groovy/Kotlin DSL), Maven, Android manifests and native build files, sbt |
+| Web / scripting | npm, Deno, Python, Ruby, Composer, Dart/Flutter (pubspec.yaml), LuaRocks |
+| Other languages | Go, .NET, Swift, CocoaPods, Xcode, Elixir, Erlang, Clojure, Haskell, OCaml, Zig, D, Julia, Nim |
+| Game projects | Godot, Unity, Unreal |
+
 Use `--threads 1` for a sequential scan, or `--threads 4` to select a worker count. The default is detected CPUs, capped at eight.
 
 ## Platform targets
