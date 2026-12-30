@@ -17,14 +17,14 @@ Current foundation: bounded parallel repository scanning, manifest discovery, Ca
 
 ### Supported project markers
 
-Rootline detects build and project manifests by filename or well-known extension. Cargo metadata is parsed; other formats are detected, not executed or fully parsed.
+Rootline detects build and project manifests by filename or well-known extension. Cargo metadata is parsed; qmake candidates require recognizable qmake syntax (so Android ProGuard rules are not flagged as qmake projects). Other formats are detected, not executed or fully parsed.
 
 | Ecosystem | Recognized markers |
 | --- | --- |
-| Rust, C/C++ | Cargo, CMake, Make, Meson, Autotools, Bazel, SCons, Xmake, Ninja, qmake |
-| JVM / Android | Gradle (Groovy/Kotlin DSL), Maven, Android manifests and native build files, sbt |
-| Web / scripting | npm, Deno, Python, Ruby, Composer, Dart/Flutter (pubspec.yaml), LuaRocks |
-| Other languages | Go, .NET, Swift, CocoaPods, Xcode, Elixir, Erlang, Clojure, Haskell, OCaml, Zig, D, Julia, Nim |
+| Rust, C/C++ | Cargo, CMake, Make, Meson, Autotools, Bazel, SCons, Xmake, Ninja, qmake, Waf, Premake, PlatformIO, west, Fortran fpm |
+| JVM / Android | Gradle (Groovy/Kotlin DSL), Maven, Ant, Android manifests and native build files, sbt |
+| Web / scripting | npm, Deno, Python, Ruby, Composer, Dart/Flutter (pubspec.yaml), LuaRocks, Elm, Gleam, ReScript, Haxe |
+| Other languages | Go, .NET, Swift, CocoaPods, Xcode, Elixir, Erlang, Clojure, Haskell, OCaml, Zig, D, Julia, Nim, Crystal, V |
 | Game projects | Godot, Unity, Unreal |
 
 Use `--threads 1` for a sequential scan, or `--threads 4` to select a worker count. The default is detected CPUs, capped at eight.
@@ -43,4 +43,4 @@ rootline --help
 
 Planned: incremental indexing and benchmarks, dependency graph, symbol search, change-impact analysis, CI checks, optional local MCP, and Cargo/npm/npx distribution. Package names and availability are not confirmed yet.
 
-This is an early development snapshot, not a stable release.
+Version **0.1.1** is an early development snapshot, not a stable release.
