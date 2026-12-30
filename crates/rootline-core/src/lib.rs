@@ -69,7 +69,7 @@ fn manifest_kind(path: &Path) -> Option<&'static str> {
     let name = path.file_name()?.to_str()?;
     match name {
         "Cargo.toml" => Some("cargo"),
-        "CMakeLists.txt" => Some("cmake"),
+        "CMakeLists.txt" | "CMakePresets.json" => Some("cmake"),
         "package.json" => Some("npm"),
         "pyproject.toml" | "setup.py" | "setup.cfg" | "requirements.txt" | "Pipfile" => {
             Some("python")
@@ -85,9 +85,21 @@ fn manifest_kind(path: &Path) -> Option<&'static str> {
         "WORKSPACE" | "WORKSPACE.bazel" | "MODULE.bazel" | "BUILD" | "BUILD.bazel" => Some("bazel"),
         "SConstruct" | "SConscript" => Some("scons"),
         "xmake.lua" => Some("xmake"),
+        "wscript" => Some("waf"),
+        "premake5.lua" | "premake4.lua" => Some("premake"),
+        "build.xml" => Some("ant"),
+        "platformio.ini" => Some("platformio"),
+        "west.yml" => Some("west"),
+        "gleam.toml" => Some("gleam"),
+        "elm.json" => Some("elm"),
+        "shard.yml" => Some("crystal"),
+        "v.mod" => Some("v"),
+        "fpm.toml" => Some("fpm"),
+        "rescript.json" | "bsconfig.json" => Some("rescript"),
+        "haxelib.json" => Some("haxe"),
         "build.ninja" => Some("ninja"),
         "go.mod" | "go.work" => Some("go"),
-        "Gemfile" => Some("ruby"),
+        "Gemfile" | "Rakefile" => Some("ruby"),
         "composer.json" => Some("composer"),
         "pubspec.yaml" => Some("dart"),
         "Package.swift" => Some("swift"),
@@ -96,7 +108,7 @@ fn manifest_kind(path: &Path) -> Option<&'static str> {
         "mix.exs" => Some("elixir"),
         "rebar.config" => Some("erlang"),
         "build.sbt" => Some("sbt"),
-        "deps.edn" | "project.clj" => Some("clojure"),
+        "deps.edn" | "project.clj" | "build.boot" => Some("clojure"),
         "cabal.project" | "stack.yaml" => Some("haskell"),
         "dune-project" => Some("ocaml"),
         "build.zig" | "build.zig.zon" => Some("zig"),
@@ -120,7 +132,29 @@ fn manifest_kind(path: &Path) -> Option<&'static str> {
     }
 }
 
-fn inspect_manifest(root: &Path, path: &Path, kind: &'static str) -> Manifest {
+// .pro/.pri are also used by Android shrinker rules and other tools.
+fn has_qmake_marker(data: &str) -> bool {
+    data.lines().any(|line| {
+        let line = line.trim();
+        if line.starts_with('#') || line.starts_with('-') {
+            return false;
+        }
+        if line.starts_with("include(") || line.starts_with("load(") {
+            return true;
+        }
+        let Some((lhs, _)) = line.split_once('=') else {
+            return false;
+        };
+        let key = lhs.trim().trim_end_matches(|c: char| matches!(c, '+' | '-' | '*' | '~')).trim();
+        matches!(
+            key,
+            "TEMPLATE" | "QT" | "CONFIG" | "TARGET" | "SOURCES" | "HEADERS"
+                | "FORMS" | "RESOURCES" | "SUBDIRS" | "INCLUDEPATH" | "LIBS" | "DEFINES"
+        )
+    })
+}
+
+fn inspect_manifest(root: &Path, path: &Path, kind: &'static str) -> Option<Manifest> {
     use std::io::Read;
     let mut result = Manifest {
         path: path.strip_prefix(root).unwrap_or(path).to_owned(),
@@ -152,9 +186,15 @@ fn inspect_manifest(root: &Path, path: &Path, kind: &'static str) -> Manifest {
         String::from_utf8(bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
     })();
     let Ok(data) = data else {
+        if kind == "qmake" {
+            return None;
+        }
         result.diagnostic = Some("unreadable-manifest");
-        return result;
+        return Some(result);
     };
+    if kind == "qmake" && !has_qmake_marker(&data) {
+        return None;
+    }
     if kind == "cargo" {
         match data.parse::<toml::Value>() {
             Ok(value) => {
@@ -182,7 +222,7 @@ fn inspect_manifest(root: &Path, path: &Path, kind: &'static str) -> Manifest {
         }
     }
     // CMakeLists is detected, not executed or heuristically treated as a full parser.
-    result
+    Some(result)
 }
 
 struct FileRecord {
@@ -255,7 +295,7 @@ pub fn scan_with_threads(path: &Path, threads: usize) -> io::Result<Report> {
                     let record = FileRecord {
                         bytes: entry.metadata().map_or(0, |meta| meta.len()),
                         language: language(path),
-                        manifest: kind.map(|kind| inspect_manifest(root_ref, path, kind)),
+                        manifest: kind.and_then(|kind| inspect_manifest(root_ref, path, kind)),
                     };
                     if tx.send(Ok(record)).is_err() {
                         WalkState::Quit
