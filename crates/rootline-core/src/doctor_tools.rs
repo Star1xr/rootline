@@ -281,13 +281,36 @@ pub(super) fn has_rules(manifest: &Manifest) -> bool {
 }
 
 pub(super) fn findings(report: &Report) -> Vec<Finding> {
-    with_probes(report, executable_on_path, installation_hint)
+    with_installations(
+        report,
+        executable_on_path,
+        installation_hint,
+        &android_doctor::Installations::from_env(),
+        |name| env::var(name).ok(),
+    )
 }
 
+#[cfg(test)]
 fn with_probes(
     report: &Report,
     on_path: impl Fn(&str) -> bool,
     hint: impl Fn(&str) -> bool,
+) -> Vec<Finding> {
+    with_installations(
+        report,
+        on_path,
+        hint,
+        &android_doctor::Installations::default(),
+        |_| None,
+    )
+}
+
+fn with_installations(
+    report: &Report,
+    on_path: impl Fn(&str) -> bool,
+    hint: impl Fn(&str) -> bool,
+    installations: &android_doctor::Installations,
+    env_override: impl Fn(&str) -> Option<String>,
 ) -> Vec<Finding> {
     let mut missing = BTreeMap::new();
     let mut available = BTreeMap::new();
@@ -303,10 +326,10 @@ fn with_probes(
                 rule.tools.iter().any(|tool| on_path(tool)) || rule.special.is_some_and(&hint)
             });
             let configured = match rule.special {
-                Some("sdk") => android_doctor::configured_sdk(&report.root, manifest),
-                Some("ndk") => android_doctor::configured_ndk(&report.root, manifest),
+                Some("sdk") => installations.configured_sdk(&report.root, manifest),
+                Some("ndk") => installations.configured_ndk(&report.root, manifest),
                 _ if manifest.kind == "cmake" => {
-                    android_doctor::configured_cmake(&report.root, manifest)
+                    installations.configured_cmake(&report.root, manifest)
                 }
                 _ => false,
             };
@@ -331,7 +354,8 @@ fn with_probes(
         message: format!("{kind}: {label} not found on PATH or in supported local/toolchain locations; a custom installation may still work"),
         path: Some(path),
     }).collect();
-    let extra = android_doctor::extra_findings(report, &on_path, &hint, |name| env::var(name).ok());
+    let extra =
+        android_doctor::extra_findings(report, &on_path, &hint, installations, env_override);
     if extra
         .iter()
         .any(|f| f.message.contains("Android SDK installation not found"))

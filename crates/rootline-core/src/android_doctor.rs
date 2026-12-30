@@ -153,23 +153,53 @@ fn standard_sdk_dirs() -> Vec<PathBuf> {
     paths
 }
 
-pub(super) fn configured_sdk(root: &Path, manifest: &Manifest) -> bool {
-    let paths = standard_sdk_dirs();
-    sdk_dirs(root, manifest, &paths).iter().any(|p| has_sdk(p))
+// Snapshot installation paths once per diagnosis. Tests can supply their own
+// paths without observing or mutating the host runner's process environment.
+#[derive(Default)]
+pub(super) struct Installations {
+    sdk: Vec<PathBuf>,
+    ndk: Vec<PathBuf>,
 }
 
-pub(super) fn configured_ndk(root: &Path, manifest: &Manifest) -> bool {
-    ndk_available(
-        root,
-        manifest,
-        &standard_sdk_dirs(),
-        &env_dirs(&[
-            "ANDROID_NDK_HOME",
-            "ANDROID_NDK_ROOT",
-            "NDK_HOME",
-            "ANDROID_NDK",
-        ]),
-    )
+impl Installations {
+    pub(super) fn from_env() -> Self {
+        Self {
+            sdk: standard_sdk_dirs(),
+            ndk: env_dirs(&[
+                "ANDROID_NDK_HOME",
+                "ANDROID_NDK_ROOT",
+                "NDK_HOME",
+                "ANDROID_NDK",
+            ]),
+        }
+    }
+
+    pub(super) fn configured_sdk(&self, root: &Path, manifest: &Manifest) -> bool {
+        sdk_dirs(root, manifest, &self.sdk)
+            .iter()
+            .any(|p| has_sdk(p))
+    }
+
+    pub(super) fn configured_ndk(&self, root: &Path, manifest: &Manifest) -> bool {
+        ndk_available(root, manifest, &self.sdk, &self.ndk)
+    }
+
+    fn configured_platform(&self, root: &Path, manifest: &Manifest, api: u32) -> bool {
+        sdk_dirs(root, manifest, &self.sdk).iter().any(|p| {
+            has_sdk(p)
+                && p.join("platforms")
+                    .join(format!("android-{api}"))
+                    .join("android.jar")
+                    .is_file()
+        })
+    }
+
+    pub(super) fn configured_cmake(&self, root: &Path, manifest: &Manifest) -> bool {
+        sdk_dirs(root, manifest, &self.sdk).iter().any(|sdk| {
+            children(&sdk.join("cmake"))
+                .any(|p| p.join("bin/cmake").is_file() || p.join("bin/cmake.exe").is_file())
+        })
+    }
 }
 
 // Plain literal assignments only. Do not expand make variables, run commands,
@@ -345,27 +375,6 @@ fn native_gradle(tokens: &[String]) -> bool {
         .any(|p| p[0] == "externalNativeBuild" && matches!(p[1].as_str(), "{" | "."))
 }
 
-fn configured_platform(root: &Path, manifest: &Manifest, api: u32) -> bool {
-    sdk_dirs(root, manifest, &standard_sdk_dirs())
-        .iter()
-        .any(|p| {
-            has_sdk(p)
-                && p.join("platforms")
-                    .join(format!("android-{api}"))
-                    .join("android.jar")
-                    .is_file()
-        })
-}
-
-pub(super) fn configured_cmake(root: &Path, manifest: &Manifest) -> bool {
-    sdk_dirs(root, manifest, &standard_sdk_dirs())
-        .iter()
-        .any(|sdk| {
-            children(&sdk.join("cmake"))
-                .any(|p| p.join("bin/cmake").is_file() || p.join("bin/cmake.exe").is_file())
-        })
-}
-
 fn legacy_target(root: &Path, manifest: &Manifest) -> Option<u32> {
     let parent = manifest.path.parent()?;
     let text = bounded_text(root, &parent.join("project.properties"))?;
@@ -406,6 +415,7 @@ pub(super) fn extra_findings(
     report: &Report,
     on_path: &impl Fn(&str) -> bool,
     hint: &impl Fn(&str) -> bool,
+    installations: &Installations,
     env_override: impl Fn(&str) -> Option<String>,
 ) -> Vec<Finding> {
     let mut findings = Vec::new();
@@ -430,13 +440,13 @@ pub(super) fn extra_findings(
                 } else {
                     legacy
                 };
-                let sdk = hint("sdk") || configured_sdk(&report.root, manifest);
+                let sdk = hint("sdk") || installations.configured_sdk(&report.root, manifest);
                 if !sdk && missing.insert("android/sdk".to_owned()) {
                     findings.push(Finding { level:"warning", code:"missing-tool", message:"android: Android SDK installation not found (platform android.jar and build tools required); standalone adb/aapt2/sdkmanager are not an SDK".into(), path:Some(manifest.path.clone()) });
                 } else if let Some(api) = api {
                     if sdk
                         && !hint("sdk")
-                        && !configured_platform(&report.root, manifest, api)
+                        && !installations.configured_platform(&report.root, manifest, api)
                         && missing.insert(format!("android/platform-{api}"))
                     {
                         findings.push(Finding { level:"warning", code:"missing-tool", message:format!("android: declared SDK platform android-{api} not found in supported SDK locations"), path:Some(manifest.path.clone()) });
@@ -457,14 +467,14 @@ pub(super) fn extra_findings(
             }
             if manifest.kind == "gradle" && native_gradle(&tokens) {
                 if !hint("ndk")
-                    && !configured_ndk(&report.root, manifest)
+                    && !installations.configured_ndk(&report.root, manifest)
                     && missing.insert("gradle/android-ndk".to_owned())
                 {
                     findings.push(Finding { level:"warning", code:"missing-tool", message:"gradle: Android NDK installation not found for externalNativeBuild; a custom or automatically provisioned NDK may still work".into(), path:Some(manifest.path.clone()) });
                 }
                 if tokens.iter().any(|t| t == "cmake")
                     && !on_path("cmake")
-                    && !configured_cmake(&report.root, manifest)
+                    && !installations.configured_cmake(&report.root, manifest)
                     && missing.insert("gradle/android-cmake".to_owned())
                 {
                     findings.push(Finding { level:"warning", code:"missing-tool", message:"gradle: CMake not found for Android externalNativeBuild; Gradle may provision it automatically".into(), path:Some(manifest.path.clone()) });
@@ -515,6 +525,7 @@ mod tests {
         .unwrap();
         let report = scan(&project.0).unwrap();
         let manifest = &report.manifests[0];
+        let installations = Installations::default();
         let dirs = sdk_dirs(&report.root, manifest, &[]);
         assert_eq!(dirs, vec![sdk.0.clone()]);
         file(&sdk.0, "cmdline-tools/latest/bin/sdkmanager");
@@ -522,8 +533,8 @@ mod tests {
         file(&sdk.0, "platforms/android-34/android.jar");
         file(&sdk.0, "build-tools/34.0.0/aapt2");
         assert!(has_sdk(&sdk.0));
-        assert!(configured_platform(&report.root, manifest, 34));
-        assert!(!configured_platform(&report.root, manifest, 19));
+        assert!(installations.configured_platform(&report.root, manifest, 34));
+        assert!(!installations.configured_platform(&report.root, manifest, 19));
         file(&sdk.0, "ndk/26.1.0/ndk-build");
         file(
             &sdk.0,
@@ -531,7 +542,37 @@ mod tests {
         );
         assert!(ndk_available(&report.root, manifest, &[], &[]));
         file(&sdk.0, "cmake/3.22.1/bin/cmake");
-        assert!(configured_cmake(&report.root, manifest));
+        assert!(installations.configured_cmake(&report.root, manifest));
+    }
+
+    #[test]
+    fn injected_installations_are_independent_of_host_environment() {
+        let project = Temp::new();
+        let sdk = Temp::new();
+        file(&project.0, "AndroidManifest.xml");
+        file(&sdk.0, "platforms/android-34/android.jar");
+        file(&sdk.0, "build-tools/34.0.0/aapt2");
+        file(&sdk.0, "ndk/26.1.0/ndk-build");
+        file(
+            &sdk.0,
+            "ndk/26.1.0/toolchains/llvm/prebuilt/linux-x86_64/bin/clang",
+        );
+        file(&sdk.0, "cmake/3.22.1/bin/cmake");
+        let report = scan(&project.0).unwrap();
+        let manifest = &report.manifests[0];
+        let empty = Installations::default();
+        assert!(!empty.configured_sdk(&report.root, manifest));
+        assert!(!empty.configured_ndk(&report.root, manifest));
+        assert!(!empty.configured_cmake(&report.root, manifest));
+        let populated = Installations {
+            sdk: vec![sdk.0.clone()],
+            ndk: vec![],
+        };
+        assert!(populated.configured_sdk(&report.root, manifest));
+        assert!(populated.configured_ndk(&report.root, manifest));
+        assert!(populated.configured_cmake(&report.root, manifest));
+        assert!(populated.configured_platform(&report.root, manifest, 34));
+        assert!(!populated.configured_platform(&report.root, manifest, 35));
     }
 
     #[test]
@@ -541,18 +582,29 @@ mod tests {
         let report = scan(&project.0).unwrap();
         asserts(&report);
         fn asserts(report: &Report) {
-            let f = extra_findings(report, &|_| false, &|_| false, |_| None);
+            let f = extra_findings(
+                report,
+                &|_| false,
+                &|_| false,
+                &Installations::default(),
+                |_| None,
+            );
             assert_eq!(f.len(), 1);
             let f = extra_findings(
                 report,
                 &|t| t == "aarch64-linux-android34-clang",
                 &|_| false,
+                &Installations::default(),
                 |_| Some("aarch64-linux-android34-clang".into()),
             );
             assert!(f.is_empty());
-            let f = extra_findings(report, &|_| false, &|_| false, |_| {
-                Some("PRIVATE_ENV_VALUE".into())
-            });
+            let f = extra_findings(
+                report,
+                &|_| false,
+                &|_| false,
+                &Installations::default(),
+                |_| Some("PRIVATE_ENV_VALUE".into()),
+            );
             assert_eq!(f.len(), 1);
             assert!(!f[0].message.contains("PRIVATE_ENV_VALUE"));
         }
